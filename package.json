@@ -1,0 +1,38 @@
+{
+  "name": "secrets-guard",
+  "version": "0.1.0",
+  "description": "Hook that blocks AI coding agents from reading .env and key files, plus env-doctor to compare .env with .env.example.",
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "malik7mb7",
+  "homepage": "https://github.com/malik7mb7/secrets-guard#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/malik7mb7/secrets-guard.git"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "readme:check": "node scripts/readme-check.mjs README.md"
+  },
+  "bin": {
+    "env-doctor": "src/env-doctor.js",
+    "secrets-guard-hook": "src/hook.js"
+  },
+  "files": [
+    "src/"
+  ],
+  "keywords": [
+    "claude-code",
+    "claude-code-hooks",
+    "secrets",
+    "dotenv",
+    "env",
+    "ai-agents",
+    "security",
+    "pretooluse"
+  ]
+}
