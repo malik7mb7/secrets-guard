@@ -13,7 +13,7 @@ const KEY = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
  * @returns {{ keys: Map<string, {line: number, empty: boolean, bare: boolean}>, invalid: number[], duplicates: string[] }}
  */
 export function parseEnv(text) {
-  const lines = text.replace(/^﻿/, "").split(/\r\n|\r|\n/);
+  const lines = text.replace(/^\uFEFF/, "").split(/\r\n|\r|\n/);
   const keys = new Map();
   const invalid = [];
   const duplicates = new Set();
@@ -82,22 +82,43 @@ const encoded = (key, { bare }) => bare && key.length >= 24 && (!key.includes("_
  */
 const printable = (key, entry) => !entry.bare && !TOKEN_PREFIX.test(key) && key.length <= 64 && ONE_CASE.test(key);
 
-/** Compare two parsed files. Only key names and line numbers come out. */
+/**
+ * Whether a name from the example file is safe to print. The example file may be a real env
+ * file given in the wrong role ("--example .env"), so a name that could be a token or a piece
+ * of encoded text is given by line number. Example files have empty values ("KEY="), so an
+ * empty value alone does not hide the name here.
+ */
+const examplePrintable = (key) => !TOKEN_PREFIX.test(key) && key.length <= 64 && ONE_CASE.test(key);
+
+/** Compare two parsed files. Only key names and line numbers come out, from either file. */
 export function compare(env, example) {
-  const expected = [...example.keys].filter(([key, entry]) => !encoded(key, entry)).map(([key]) => key);
-  const known = new Set(expected);
+  const expected = [...example.keys].filter(([key, entry]) => !encoded(key, entry));
+  const known = new Set(expected.filter(([key]) => examplePrintable(key)).map(([key]) => key));
   const hidden = [];
   const names = [];
   for (const [key, entry] of env.keys) {
     if (known.has(key) || printable(key, entry)) names.push(key);
     else hidden.push(entry.line);
   }
+  const missing = [];
+  // Names of the example file that are not printed: missing from the env file (a problem), or not.
+  const missingExample = [];
+  const exampleHidden = [];
+  const isExpected = new Set(expected.map(([key]) => key));
+  for (const [key, entry] of example.keys) {
+    if (known.has(key)) {
+      if (!env.keys.has(key)) missing.push(key);
+    } else if (isExpected.has(key) && !env.keys.has(key)) missingExample.push(entry.line);
+    else exampleHidden.push(entry.line);
+  }
   return {
-    missing: expected.filter((k) => !env.keys.has(k)),
+    missing,
+    missingExampleLines: missingExample,
     empty: names.filter((k) => env.keys.get(k).empty),
     extra: names.filter((k) => !known.has(k)),
     duplicates: env.duplicates.filter((k) => names.includes(k)),
     hiddenLines: hidden,
+    exampleHiddenLines: exampleHidden,
     invalidLines: env.invalid,
     exampleInvalidLines: example.invalid,
   };
@@ -138,7 +159,9 @@ const LABELS = [
   ["empty", "Empty (present, with no value)"],
   ["extra", "Extra (not in the example)"],
   ["duplicates", "Defined more than once"],
+  ["missingExampleLines", "Missing, with a name not printed in case it is part of a value (line numbers in the example file)"],
   ["hiddenLines", "Lines with an unexpected name, not printed in case it is part of a value (numbers)"],
+  ["exampleHiddenLines", "Lines in the example file with a name not printed in case it is part of a value (numbers)"],
   ["invalidLines", "Lines that could not be read in the env file (numbers)"],
   ["exampleInvalidLines", "Lines that could not be read in the example file (numbers)"],
 ];
@@ -166,8 +189,8 @@ export function main(argv = process.argv.slice(2), out = console) {
     }
   }
   const report = compare(parsed.env, parsed.example);
-  const extras = ["extra", "duplicates", "hiddenLines"];
-  const failing = ["missing", "empty", "invalidLines", "exampleInvalidLines", ...(opts.strict ? extras : [])];
+  const extras = ["extra", "duplicates", "hiddenLines", "exampleHiddenLines"];
+  const failing = ["missing", "missingExampleLines", "empty", "invalidLines", "exampleInvalidLines", ...(opts.strict ? extras : [])];
   const ok = failing.every((name) => report[name].length === 0);
   if (opts.json) {
     out.log(JSON.stringify({ ok, ...report }, null, 2));

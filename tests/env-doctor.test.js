@@ -143,6 +143,8 @@ test("a line of base64url text in the example file is not printed as a missing k
   const tail = "Rk_FLRS1ub3QtYS1yZWFsLXNlY3JldA-x=";
   const example = parseEnv(`API_KEY=\n${tail}\nNEXT_PUBLIC_SUPABASE_ANON_KEY=\nshort_mixed_Key=\n`);
   const report = compare(parseEnv(""), example);
-  assert.deepEqual(report.missing, ["API_KEY", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "short_mixed_Key"]);
+  assert.deepEqual(report.missing, ["API_KEY", "NEXT_PUBLIC_SUPABASE_ANON_KEY"]);
+  // A mixed-case name could be a token written on its own line: given by line number.
+  assert.deepEqual(report.missingExampleLines, [4]);
   assert.ok(!JSON.stringify(report).includes(tail));
 });

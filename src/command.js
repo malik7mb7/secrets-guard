@@ -43,7 +43,9 @@ const KEY_OPTIONS = {
   openssl: /^-(keyout|out)$/,
 };
 // Variables that point a program at a certificate or key it uses itself.
-const KEY_VARIABLES = /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|AWS_CA_BUNDLE|GIT_SSL_CAINFO|GIT_SSH_COMMAND|KUBECONFIG)=/;
+const KEY_VARIABLES = /^(NODE_EXTRA_CA_CERTS|SSL_CERT_FILE|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|AWS_CA_BUNDLE|GIT_SSL_CAINFO|KUBECONFIG)=/;
+// Variables whose value is itself a command line that a program runs through a shell.
+const COMMAND_VARIABLES = /^(\$env:)?(GIT_SSH_COMMAND|GIT_SSH|GIT_EDITOR|GIT_PAGER|GIT_EXTERNAL_DIFF|GIT_ASKPASS|SSH_ASKPASS|EDITOR|VISUAL|PAGER)=/i;
 
 // ripgrep options that take the next word as their value.
 const RIPGREP_VALUES = /^(-[a-zA-Z.]*[tTgGMjErd]|--(glob|iglob|color|colors|sort|sortr|max-columns|after-context|before-context|context-separator|threads|encoding|replace|max-filesize|engine|path-separator|pre|pre-glob|type-add))$/;
@@ -62,6 +64,10 @@ function unwrap(words) {
     if (/^\$[A-Za-z_][\w:]*$/.test(value) && /^\+?=$/.test(words[i + 1]?.value ?? "")) {
       // '$env:SSL_CERT_FILE = "certs/server.pem"' points a program at a certificate.
       const setting = /^\$env:/i.test(value) && KEY_VARIABLES.test(`${value.slice(5)}=`);
+      // '$env:GIT_SSH_COMMAND = "..."': the value is a command line, checked as one.
+      if (/^\$env:/i.test(value) && COMMAND_VARIABLES.test(`${value.slice(5)}=`) && words.length === i + 3) {
+        return { assignments: [{ value: `${value.slice(5)}=${words[i + 2].value}`, quoted: true }], assigned: true, rest: [] };
+      }
       if (setting && words.length === i + 3) return { assignments, assigned: true, rest: [] };
       assigned = true;
       i++;
@@ -186,8 +192,26 @@ function isSafeCopy(verb, args, secretArgs, options) {
   return Boolean(dest) && (secretArgs.every((a) => a === dest) || findSecret(dest.value, options) !== null);
 }
 
+// "New-Item -ItemType HardLink|SymbolicLink|Junction": a link is a copy under another name.
+const LINK_TYPE = /^(-[a-z]*:)?(hardlink|symboliclink|junction)$/i;
+const LINK_NAME_OPTION = /^-(p|pa|pat|path|lp|literalpath|pspath|n|na|nam|name)$/i;
+
+/**
+ * A link made with New-Item is safe only when every secret it names is the new link's own name
+ * (the value of -Path or -Name), never what the link points to (-Target or -Value).
+ */
+function isSafeLink(args, secretArgs) {
+  const names = new Set();
+  args.forEach((a, i) => {
+    if (LINK_NAME_OPTION.test(a.value) && args[i + 1]) names.add(args[i + 1]);
+    else if (/^-(p|pa|pat|path|lp|literalpath|pspath|n|na|nam|name):./i.test(a.value)) names.add(a);
+  });
+  return secretArgs.every((a) => names.has(a));
+}
+
 /** True when this command cannot print the contents of the secret it names. */
 function isHarmless(verb, args, secretArgs, options) {
+  if ((verb === "new-item" || verb === "ni") && args.some((a) => LINK_TYPE.test(a.value))) return isSafeLink(args, secretArgs);
   // These read a list of names from a file and quote its lines in error messages.
   if (args.some((a) => /^--files0?-from(=|$)/.test(a.value)) || (verb === "file" && args.some((a) => /^(-f|--files-from)/.test(a.value)))) return false;
   if (verb === "find") return !args.some((a) => /^-(exec|execdir|ok|okdir|fprint)/.test(a.value));
@@ -196,6 +220,14 @@ function isHarmless(verb, args, secretArgs, options) {
   // Generating a new key writes the file.
   if (verb === "ssh-keygen") return args.some((a) => a.value === "-t");
   if (verb === "env-doctor") {
+    // The example file should be an example: a secret file in that role is refused, so that
+    // a swapped call ("--example .env --env .env.example") is not a way round the hook.
+    const asExample = new Set();
+    args.forEach((a, i) => {
+      if (a.value === "--example" && args[i + 1]) asExample.add(args[i + 1]);
+      else if (a.value.startsWith("--example=")) asExample.add(a);
+    });
+    if (secretArgs.some((a) => asExample.has(a))) return false;
     return secretArgs.every((a) => pieces(a.value).some((p) => /(^|[\\/])\.env[^\\/]*$|\.env$/i.test(p)));
   }
   if (COPIERS.has(verb)) return isSafeCopy(verb, args, secretArgs, options);
@@ -495,9 +527,17 @@ export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rule
       if (hit) return blocked(hit);
     }
     const { assignments, assigned, rest } = unwrap(command.words);
+    // "GIT_SSH_COMMAND='cat .env #' git fetch": git runs the value through a shell.
+    const commandValues = [...assignments, ...(/^(export|declare|typeset|local|set|setx)$/.test(verbOf(rest[0]?.value ?? "")) ? rest.slice(1) : [])]
+      .filter((w) => COMMAND_VARIABLES.test(w.value));
+    for (const w of commandValues) {
+      if (depth >= MAX_NESTING) return "has too many nested commands to check";
+      const reason = checkCommand(w.value.slice(w.value.indexOf("=") + 1), { dialect: "bash", cwd: options.cwd, rules, dotfiles: options.dotfiles }, depth + 1);
+      if (reason) return reason;
+    }
     // "f=.env" followed by "cat $f".
     for (const w of assignments) {
-      if (KEY_VARIABLES.test(w.value)) continue;
+      if (KEY_VARIABLES.test(w.value) || COMMAND_VARIABLES.test(w.value)) continue;
       const hit = find(w.value);
       if (hit) return blocked(hit, "stores the name of a secret file in a variable");
     }
@@ -537,7 +577,7 @@ export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rule
     // Code has been checked as code; do not read it again as a file name.
     const handled = new Set(inner.flatMap((part) => part.used));
     args = args.filter((a) => !handled.has(a));
-    if (/^(export|declare|typeset|local|set)$/.test(verb)) args = args.filter((a) => !KEY_VARIABLES.test(a.value));
+    if (/^(export|declare|typeset|local|set|setx)$/.test(verb)) args = args.filter((a) => !KEY_VARIABLES.test(a.value) && !COMMAND_VARIABLES.test(a.value));
 
     // .NET calls such as [IO.File]::ReadAllText(".env", ...) leave the path in a group of its own.
     const owner = command.outer && unwrap(command.outer).rest[0];

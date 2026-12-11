@@ -57,7 +57,18 @@ export function check(event, rules = makeRules()) {
   const input = event?.tool_input ?? {};
   const cwd = typeof event?.cwd === "string" && event.cwd ? event.cwd : process.cwd();
   const file = (value) => {
-    const hit = typeof value === "string" && findSecret(value.replace(/^file:\/\//i, ""), { cwd, rules });
+    if (typeof value !== "string") return null;
+    let path = value;
+    if (/^file:\/\//i.test(path)) {
+      // A file:// URI: "%2Eenv" is ".env" to any tool that decodes it, and "/C:/x" is "C:/x".
+      path = path.replace(/^file:\/\//i, "").replace(/^\/([A-Za-z]:[\\/])/, "$1");
+      try {
+        path = decodeURIComponent(path);
+      } catch {
+        /* a lone "%": keep the text as it is */
+      }
+    }
+    const hit = findSecret(path, { cwd, rules });
     return hit ? `${tool} would read a secret file: ${basename(hit)}` : null;
   };
 

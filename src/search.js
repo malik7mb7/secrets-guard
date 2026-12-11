@@ -30,10 +30,14 @@ function linksToSecret(path, rules) {
   }
 }
 
+// A repository's own config can name programs that git starts (core.fsmonitor, hooks).
+// These listings need neither, so both are turned off for every call.
+export const GIT_SAFE_CONFIG = ["-c", "core.fsmonitor=false", "-c", `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`];
+
 /** Run git quietly. Returns its output, or null when git failed, found nothing or is missing. */
 function git(args, cwd) {
   try {
-    return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 64 * 1024 * 1024 });
+    return execFileSync("git", [...GIT_SAFE_CONFIG, ...args], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5000, maxBuffer: 64 * 1024 * 1024 });
   } catch {
     return null;
   }
