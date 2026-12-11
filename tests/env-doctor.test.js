@@ -137,3 +137,12 @@ test("runs as a program", () => {
   assert.match(result.stdout, /MISSING/);
   assert.ok(!(result.stdout + result.stderr).includes(FAKE));
 });
+
+test("a line of base64url text in the example file is not printed as a missing key", () => {
+  // Made-up text shaped like the tail of a base64url value that spilled onto its own line.
+  const tail = "Rk_FLRS1ub3QtYS1yZWFsLXNlY3JldA-x=";
+  const example = parseEnv(`API_KEY=\n${tail}\nNEXT_PUBLIC_SUPABASE_ANON_KEY=\nshort_mixed_Key=\n`);
+  const report = compare(parseEnv(""), example);
+  assert.deepEqual(report.missing, ["API_KEY", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "short_mixed_Key"]);
+  assert.ok(!JSON.stringify(report).includes(tail));
+});

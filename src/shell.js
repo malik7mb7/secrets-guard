@@ -11,7 +11,7 @@ const MAX_DEPTH = 6;
  *   reads     words that follow "<" (the shell reads these files)
  *   pipedFrom / pipedTo   the neighbouring commands in a pipeline
  *   captured  true when the output is used by another command: $(...), (...), backticks
- *   heredocs  bodies of "<<" blocks given to this command
+ *   heredocs  bodies of "<<" blocks and "<<<" strings given to this command
  */
 export function parseCommands(line, dialect = "bash", depth = 0, captured = false) {
   const ps = dialect === "powershell";
@@ -33,6 +33,8 @@ export function parseCommands(line, dialect = "bash", depth = 0, captured = fals
   const endWord = () => {
     if (word) {
       if (redirect === "<") command.reads.push(word);
+      // A here-string is text on standard input, like the body of a "<<" block.
+      else if (redirect === "<<<") command.heredocs.push(word.value);
       else if (redirect === null) command.words.push(comma ? { ...word, afterComma: true } : word);
       comma = false;
       redirect = null;
@@ -55,7 +57,11 @@ export function parseCommands(line, dialect = "bash", depth = 0, captured = fals
   };
   // Nested commands remember the command they were written in.
   const nest = (inner, isCaptured, parent) => {
-    if (depth >= MAX_DEPTH) return [];
+    // Too deep to follow: leave a marker, so the caller blocks rather than miss a command.
+    if (depth >= MAX_DEPTH) {
+      nested.push({ ...newCommand(isCaptured), tooDeep: true, parent });
+      return [];
+    }
     const found = parseCommands(inner, dialect, depth + 1, isCaptured);
     for (const one of found) one.parent ??= parent;
     nested.push(...found);
@@ -84,10 +90,16 @@ export function parseCommands(line, dialect = "bash", depth = 0, captured = fals
     }
     return line.length;
   };
+  // The backtick that ends `...`: an escaped one ("\`") starts a nested substitution instead.
   const backtickEnd = (from) => {
-    const end = line.indexOf("`", from);
-    return end === -1 ? line.length : end;
+    for (let j = from; j < line.length; j++) {
+      if (line[j] === "\\") j++;
+      else if (line[j] === "`") return j;
+    }
+    return line.length;
   };
+  // Inside `...`, "\`", "\\" and "\$" stand for the plain character.
+  const backtickBody = (from, end) => line.slice(from, end).replace(/\\([`\\$])/g, "$1");
 
   while (i < line.length) {
     const c = line[i];
@@ -121,7 +133,7 @@ export function parseCommands(line, dialect = "bash", depth = 0, captured = fals
           j = end;
         } else if (!ps && d === "`") {
           const end = backtickEnd(j + 1);
-          substitute(line.slice(j + 1, end));
+          substitute(backtickBody(j + 1, end));
           j = end;
         } else add(d);
       }
@@ -141,7 +153,7 @@ export function parseCommands(line, dialect = "bash", depth = 0, captured = fals
       }
     } else if (!ps && c === "`") {
       const end = backtickEnd(i + 1);
-      substitute(line.slice(i + 1, end));
+      substitute(backtickBody(i + 1, end));
       add("$()");
       i = end + 1;
     } else if ((c === "$" || (!ps && (c === "<" || c === ">")) || (ps && c === "@")) && next === "(") {

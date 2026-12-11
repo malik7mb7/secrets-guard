@@ -10,6 +10,7 @@ import { basename, expandHome, expandOnDisk, findSecret, hasWildcard, makeRules 
 import { globMatcher, secretInSearch, TOO_MANY } from "./search.js";
 
 const MAX_NESTING = 5;
+const MAX_COMMANDS = 1000;
 
 const set = (words) => new Set(words.split(/\s+/));
 
@@ -27,7 +28,9 @@ const INTERPRETER = /^(python[\d.]*|py|node|deno|bun|ruby|perl|php)$/;
 const SEARCHERS = set("grep egrep fgrep zgrep rg ag ack findstr select-string sls");
 const SCRIPTED = set("sed awk gawk jq yq");
 const READERS = set("cat gc get-content type less more head tail nl tac strings xxd od base64 select-string sls grep sed awk");
-const LISTERS = set("ls dir find fd get-childitem gci");
+const LISTERS = set("ls dir find fd get-childitem gci du tree");
+// Commands that take file names from standard input and act on each one.
+const NAME_READERS = set("xargs parallel done read mapfile readarray");
 // Safe places to send a list of file names or env-doctor's report.
 const NAME_FILTERS = set("head tail sort uniq wc grep egrep rg ag findstr cut tr less more column nl");
 const PS_NAME_FILTERS = set("select-object select sort-object sort measure-object measure format-table ft format-list fl out-string rg");
@@ -264,7 +267,8 @@ function recursiveSearch(verb, args, options, { piped, namesUsed }) {
     exclude,
     // "-u" ignores .gitignore, a second "u" also searches hidden files: "-iuu", "-u -u".
     hidden: !ripgrep || has(/^(--hidden|-\.)$/) || flags.filter((f) => /^(-[a-zA-Z.]+|--unrestricted)$/.test(f)).join("").replace("--unrestricted", "u").split("u").length > 2,
-    respectIgnore: ripgrep && !has(/^(-[a-zA-Z.]*u[a-zA-Z.]*|--unrestricted|--no-ignore.*)$/),
+    // Following links ("rg -L") needs the folder walk, which looks behind each link.
+    respectIgnore: ripgrep && !has(/^(-[a-zA-Z.]*[uL][a-zA-Z.]*|--unrestricted|--no-ignore.*|--follow)$/),
   };
   for (const target of positional.length ? positional : ["."]) {
     for (const root of searchRoots(target, options)) {
@@ -308,18 +312,28 @@ function listedSecret(verb, words, ps, options) {
       } while (words[i + 1]?.afterComma);
     } else if (/^-(path|literalpath)$/.test(lower) && verb !== "find") {
       targets.push(args[++i] ?? ".");
-    } else if (/^-(depth|maxdepth|mindepth|type|newer|size|user)$/.test(lower) || (verb === "fd" && lower === "-t")) {
+    } else if (
+      /^-(depth|maxdepth|mindepth|type|newer|size|user)$/.test(lower) ||
+      (verb === "fd" && lower === "-t") ||
+      (verb === "du" && /^(-d|-b|-B|-t|--max-depth|--block-size|--threshold)$/.test(a)) ||
+      (verb === "tree" && /^-[LIP]$/.test(a)) ||
+      (verb === "git ls-files" && /^(-x|-X|--exclude|--exclude-from|--format)$/.test(a))
+    ) {
       i++;
     } else if (!a.startsWith("-") && a !== "{}" && (verb !== "find" || findPaths)) {
       targets.push(a);
     }
     negated = false;
   }
-  const recursive = verb === "find" || verb === "fd" || args.some((a) => /^(-[a-z]*r[a-z]*|-recurse)$/i.test(a));
-  const hidden = ps || verb === "find" || args.some((a) => /^(-[a-zA-Z]*[aA][a-zA-Z]*|-force|-hidden|--hidden|-H)$/i.test(a));
+  // du, tree and git ls-files walk the whole folder; du and git also list hidden files.
+  const walks = /^(find|fd|du|tree|git ls-files)$/.test(verb);
+  const recursive = walks || args.some((a) => /^(-[a-z]*r[a-z]*|-recurse)$/i.test(a));
+  const hidden = ps || /^(find|du|git ls-files)$/.test(verb) || args.some((a) => /^(-[a-zA-Z]*[aA][a-zA-Z]*|-force|-hidden|--hidden|-H)$/i.test(a));
+  // Without "--others" git lists only what it tracks; with it, what .gitignore leaves out.
+  const respectIgnore = verb === "git ls-files" && !args.some((a) => /^(-i|--ignored)$/.test(a));
   for (const target of targets.length ? targets : ["."]) {
     for (const root of searchRoots(target, options)) {
-      const hit = secretInSearch(root, { rules: options.rules, include, exclude, hidden, maxDepth: recursive ? 32 : 0 });
+      const hit = secretInSearch(root, { rules: options.rules, include, exclude, hidden, respectIgnore, maxDepth: recursive ? 32 : 0 });
       if (hit) return hit;
     }
   }
@@ -371,9 +385,12 @@ function listAndRead(commands, ps, options) {
     const args = rest.slice(1).map((a) => a.value);
     const runsReader = verb === "find" && args.some((a, i) => /^-(exec|execdir|ok)$/.test(a) && READERS.has(verbOf(args[i + 1] ?? "")));
     if (runsReader) reads = true;
-    if (LISTERS.has(verb) && (command.pipedTo || command.captured || assigned || runsReader || groups > 0)) {
+    // "git ls-files" lists every file that git knows about.
+    const gitList = verb === "git" && gitParts(rest.slice(1)).sub === "ls-files";
+    if ((LISTERS.has(verb) || gitList) && (command.pipedTo || command.captured || assigned || runsReader || groups > 0)) {
       listingCaptured ||= command.captured;
-      listed ??= listedSecret(verb, rest.slice(1), ps, { ...options, cwd: command.cwd ?? options.cwd });
+      const words = gitList ? gitParts(rest.slice(1)).rest : rest.slice(1);
+      listed ??= listedSecret(gitList ? "git ls-files" : verb, words, ps, { ...options, cwd: command.cwd ?? options.cwd });
     }
     // The reader may be written inside a script: xargs sh -c 'cat "$@"'.
     if (verb === "xargs") reads ||= args.some((a) => a.split(/[\s;|&"'()]+/).some((t) => t && READERS.has(verbOf(t))));
@@ -442,10 +459,14 @@ function embedded(verb, words, dialect) {
  * @param {{ dialect?: "bash"|"powershell", cwd?: string, rules?: object }} [options]
  * @returns {string|null} the reason to block it, or null to let it through
  */
-export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rules = makeRules() } = {}, depth = 0) {
+export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rules = makeRules(), dotfiles = false } = {}, depth = 0) {
   const ps = dialect === "powershell";
-  const options = { cwd, rules, dotfiles: ps };
+  // "shopt -s dotglob", "GLOBIGNORE=..." (bash) and "setopt globdots" (zsh) let "*" match ".env".
+  const options = { cwd, rules, dotfiles: ps || dotfiles || /dotglob|glob_?dots|globignore/i.test(line) };
   const commands = parseCommands(line, dialect);
+  if (commands.some((command) => command.tooDeep)) return "has too many nested commands to check";
+  // Checking each command against every later one in a pipe grows fast: block instead of timing out.
+  if (commands.length > MAX_COMMANDS) return `has more than ${MAX_COMMANDS} commands to check`;
   const find = (value) => {
     for (const p of pieces(value)) {
       const hit = findSecret(p, options);
@@ -497,6 +518,11 @@ export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rule
     for (const body of command.heredocs) {
       if (SHELLS.has(verb)) inner.push({ shell: verb === "pwsh" || verb === "powershell" ? "powershell" : "bash", code: body, used: [] });
       else if (INTERPRETER.test(verb)) inner.push({ language: verb, code: body, used: [] });
+      else if (NAME_READERS.has(verb)) {
+        // "xargs cat <<< .env": the text is a list of file names to open.
+        const hit = body.split(/\s+/).map(find).find(Boolean);
+        if (hit) return blocked(hit, "passes the name of a secret file to another command");
+      }
     }
     for (const part of inner) {
       if (part.language) {
@@ -504,7 +530,7 @@ export function checkCommand(line, { dialect = "bash", cwd = process.cwd(), rule
         if (hit) return blocked(hit);
       } else {
         if (depth >= MAX_NESTING) return "has too many nested commands to check";
-        const reason = checkCommand(part.code, { dialect: part.shell, cwd: options.cwd, rules }, depth + 1);
+        const reason = checkCommand(part.code, { dialect: part.shell, cwd: options.cwd, rules, dotfiles: options.dotfiles }, depth + 1);
         if (reason) return reason;
       }
     }

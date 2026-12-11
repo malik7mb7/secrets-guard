@@ -1,7 +1,7 @@
 // Would a search of a whole folder show lines from a secret file?
 
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { basename as nameOf, dirname, join, relative } from "node:path";
 import { basename, globToRegExp, isNetworkPath, isSecretName, makeRules } from "./paths.js";
 
@@ -20,6 +20,14 @@ export function globMatcher(glob) {
   const ext = glob.match(/(?:^|\/)\*\.(?:\{([a-z,]+)\}|([a-z]+))$/i);
   matcher.sourceOnly = Boolean(ext) && (ext[1] ?? ext[2]).split(",").every((e) => SOURCE_EXTENSIONS.has(e));
   return matcher;
+}
+
+function linksToSecret(path, rules) {
+  try {
+    return isSecretName(realpathSync.native(path), rules);
+  } catch {
+    return false;
+  }
 }
 
 /** Run git quietly. Returns its output, or null when git failed, found nothing or is missing. */
@@ -94,7 +102,8 @@ export function secretInSearch(root, { rules = makeRules(), maxDepth = 32, inclu
         if (!skipped && depth < maxDepth && entry.name !== ".git" && entry.name !== "node_modules") queue.push([full, depth + 1]);
         continue;
       }
-      if (!isSecretName(full, rules)) continue;
+      // A link such as "notes.txt -> ../.env" is read through when the search follows links.
+      if (!isSecretName(full, rules) && !(entry.isSymbolicLink() && linksToSecret(full, rules))) continue;
       const path = relative(root, full).replace(/\\/g, "/");
       if (counts(path)) found.push(path);
     }

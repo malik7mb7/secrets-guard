@@ -7,6 +7,7 @@ import { symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { check, run, parseOptions, settingsSnippet } from "../src/hook.js";
+import { globToRegExp } from "../src/paths.js";
 import { makeProject, FAKE } from "./fixture.js";
 
 const project = makeProject();
@@ -390,7 +391,102 @@ test("--print-config prints settings that point at this copy of the hook", () =>
 test("very long and awkward input finishes", () => {
   assert.equal(bash(`echo ${"a ".repeat(20000)}`), null);
   assert.equal(bash(`cat ${"{a,b}".repeat(30)}`), null);
-  assert.equal(bash(`echo ${"$(".repeat(50)}`), null);
+  assert.ok(bash(`echo ${"$(".repeat(50)}`), "nesting too deep to follow is blocked");
   assert.ok(bash("bash -c \"bash -c 'cat .env'\""));
   assert.ok(bash(`cat ${"*a".repeat(40)}b`), "a pattern with a great many wildcards is not expanded");
+});
+
+test("a here-string is checked like a here-document", () => {
+  for (const command of [
+    'bash <<< "cat .env"', "sh <<<'cat config/prod.env'", "python3 <<< \"print(open('.env').read())\"",
+    "node - <<< \"console.log(require('fs').readFileSync('.env', 'utf8'))\"",
+  ]) {
+    assert.ok(bash(command), command);
+  }
+});
+
+test("file names passed on standard input to xargs or a read loop", () => {
+  for (const command of ["xargs cat <<< .env", "xargs cat <<EOF\n.env\nEOF", 'while read f; do cat "$f"; done <<< .env', "read f <<< .env; cat $f"]) {
+    assert.ok(bash(command), command);
+  }
+  for (const command of [
+    "xargs -n1 echo <<< 'a b'", "cat <<EOF > notes.md\nCopy .env.example to .env\nEOF",
+    "git commit -m \"$(cat <<'EOF'\nStop tracking .env\nEOF\n)\"",
+  ]) {
+    assert.equal(bash(command), null, command);
+  }
+});
+
+test('"*" matches hidden files once dotglob or globdots is on', () => {
+  for (const command of ["shopt -s dotglob; cat *", "GLOBIGNORE=x; cat *", "setopt globdots; cat *", "bash -O dotglob -c 'cat *'"]) {
+    assert.ok(bash(command), command);
+  }
+  assert.equal(bash("cat *"), null);
+});
+
+test("du, tree and git ls-files listings handed to a reader", () => {
+  for (const command of ["du -a | xargs cat", "du -d 3 -a . | cut -f2 | xargs cat", "tree -fai --noreport | xargs cat", "git ls-files -o | xargs cat"]) {
+    assert.ok(bash(command), command);
+  }
+  for (const command of ["du -sh .", "du -a | sort -n | tail", "tree -L 2", "git ls-files | xargs wc -l"]) {
+    assert.equal(bash(command), null, command);
+  }
+});
+
+test("matching a wildcard takes one pass, whatever the pattern", () => {
+  const slow = makeProject({ [`${"a".repeat(80)}.txt`]: "x", "prod.env": `A=${FAKE}\n` });
+  try {
+    const glob = `${"*a".repeat(8)}*b`;
+    const started = Date.now();
+    check({ tool_name: "Bash", tool_input: { command: `cat ${glob}` }, cwd: slow.dir });
+    check({ tool_name: "Grep", tool_input: { pattern: "x", output_mode: "content", glob }, cwd: slow.dir });
+    check({ tool_name: "Bash", tool_input: { command: `find . -name '${glob}' | xargs cat` }, cwd: slow.dir });
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+  } finally {
+    slow.remove();
+  }
+});
+
+test("wildcards keep their meaning", () => {
+  const cases = [
+    ["*.env", "prod.env", true], ["*.env", "a/prod.env", false], ["**/*.env", "a/b/prod.env", true], ["**/*.env", "prod.env", true],
+    ["src/**", "src/a/b.js", true], [".e?v", ".env", true], [".e?v", ".e/v", false], ["*.[pk]e[my]", "server.KEY", true],
+    ["[!a]*", "b.txt", true], ["[!a]*", "a.txt", false], ["a[b", "a[b", true], ["**", "a/b", true], ["*", "a/b", false],
+    ["a**b", "a/x/b", true], ["", "", true], ["x", "", false],
+  ];
+  for (const [glob, text, expected] of cases) assert.equal(globToRegExp(glob).test(text), expected, `${glob} ${text}`);
+});
+
+test("a folder search notices a link to a secret file", (t) => {
+  const linked = makeProject({ "secret/.env": `A=${FAKE}\n`, "work/a.js": "A\n" });
+  try {
+    try {
+      symlinkSync(join(linked.dir, "secret/.env"), join(linked.dir, "work/notes.txt"));
+    } catch {
+      return t.skip("this system does not allow creating symlinks");
+    }
+    const r = check({ tool_name: "Bash", tool_input: { command: "grep -R API ." }, cwd: join(linked.dir, "work") });
+    assert.match(r, /notes\.txt/);
+  } finally {
+    linked.remove();
+  }
+});
+
+test("commands nested deeper than the parser follows are blocked, not skipped", () => {
+  const deep = (n) => `${"echo $(".repeat(n)}cat .env${")".repeat(n)}`;
+  assert.ok(bash(deep(7)));
+  assert.ok(bash(deep(12)));
+  assert.ok(bash('echo "$(echo "$(echo "$(echo "$(echo "$(echo "$(echo "$(cat .env)")")")")")")"'));
+  assert.ok(ps(`Write-Host ${"(".repeat(8)}gc .env${")".repeat(8)}`));
+  assert.equal(bash("echo $(echo $(date))"), null);
+});
+
+test("nested backticks are read as nested commands", () => {
+  assert.ok(bash("echo `echo \\`cat .env\\``"));
+  assert.equal(bash("echo `date` `echo \\`whoami\\``"), null);
+});
+
+test("a line with very many commands is blocked rather than left to time out", () => {
+  assert.ok(bash(`${"ls | ".repeat(1200)}cat`));
+  assert.equal(bash(`${"ls; ".repeat(200)}pwd`), null);
 });

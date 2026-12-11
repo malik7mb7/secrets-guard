@@ -45,9 +45,16 @@ export function basename(path) {
   return p.slice(p.lastIndexOf("/") + 1);
 }
 
-/** Turn a glob into a RegExp. `*` and `?` stay inside one path segment, `**` crosses segments. */
+/**
+ * Compile a glob, ignoring case. `*` and `?` stay inside one path segment, `**` crosses segments.
+ *
+ * The result has a `test(text)` method like a RegExp. It runs the pattern as a set of
+ * states, one pass over the text, so a pattern such as "*a*a*a*a*a*b" cannot make it
+ * backtrack for minutes, which a RegExp would.
+ */
 export function globToRegExp(glob) {
-  let out = "";
+  // Each step: "char", "one" (?), "class" ([...]), "star" (*), "any" (**), "dirs" (**/).
+  const steps = [];
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
     if (c === "*") {
@@ -55,25 +62,65 @@ export function globToRegExp(glob) {
         i++;
         if (glob[i + 1] === "/") {
           i++;
-          out += "(?:.*/)?";
-        } else out += ".*";
-      } else out += "[^/]*";
-    } else if (c === "?") out += "[^/]";
-    else if (c === "[") {
+          steps.push({ kind: "dirs" });
+        } else steps.push({ kind: "any" });
+      } else steps.push({ kind: "star" });
+    } else if (c === "?") steps.push({ kind: "one" });
+    else if (c === "[" && glob.indexOf("]", i + 2) !== -1) {
       const end = glob.indexOf("]", i + 2);
-      if (end === -1) out += "\\[";
-      else {
-        const body = glob.slice(i + 1, end).replace(/^[!^]/, "^").replace(/\\/g, "\\\\");
-        out += `[${body}]`;
-        i = end;
+      const body = glob.slice(i + 1, end).replace(/^[!^]/, "^").replace(/\\/g, "\\\\");
+      let re;
+      try {
+        re = new RegExp(`^[${body}]$`, "i");
+      } catch {
+        re = /^(?!)/;
       }
-    } else out += c.replace(/[.+^${}()|\\\]]/, "\\$&");
+      steps.push({ kind: "class", re });
+      i = end;
+    } else steps.push({ kind: "char", c: c.toLowerCase() });
   }
-  try {
-    return new RegExp(`^${out}$`, "i");
-  } catch {
-    return /^(?!)/;
-  }
+  // Repeated stars match the same text as one.
+  const plan = steps.filter((s, k) => !(s.kind === "star" && steps[k - 1]?.kind === "star"));
+  const n = plan.length;
+  // Add every state reachable without reading a character.
+  const close = (states) => {
+    for (let k = 0; k < n; k++) if (states[k] && /^(star|any|dirs)$/.test(plan[k].kind)) states[k + 1] = 1;
+    return states;
+  };
+  return {
+    test(text) {
+      let states = new Uint8Array(n + 1);
+      states[0] = 1;
+      states = close(states);
+      for (const raw of String(text)) {
+        const c = raw.toLowerCase();
+        const next = new Uint8Array(n + 1);
+        let any = false;
+        for (let k = 0; k < n; k++) {
+          if (!states[k]) continue;
+          const s = plan[k];
+          let stay = false;
+          let advance = false;
+          if (s.kind === "char") advance = c === s.c;
+          else if (s.kind === "one") advance = c !== "/";
+          else if (s.kind === "class") advance = s.re.test(raw);
+          else if (s.kind === "star") stay = c !== "/";
+          else if (s.kind === "any") stay = true;
+          else {
+            // "**/": any text that ends with "/", or nothing at all.
+            stay = true;
+            advance = c === "/";
+          }
+          if (stay) next[k] = 1;
+          if (advance) next[k + 1] = 1;
+          any ||= stay || advance;
+        }
+        if (!any) return false;
+        states = close(next);
+      }
+      return states[n] === 1;
+    },
+  };
 }
 
 /** Expand "{a,b}" the way bash and ripgrep do. Bounded, so a hostile pattern cannot explode. */

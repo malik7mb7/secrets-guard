@@ -66,17 +66,21 @@ function closingQuote(text, quote) {
   return -1;
 }
 
-/** A long bare run with no "_" is more likely encoded text than a name. */
-const encoded = (key, { bare }) => bare && key.length >= 24 && !key.includes("_");
-
 // The start of well-known access tokens.
 const TOKEN_PREFIX = /^(gh[pousr]_|github_pat_|sk_|sk-|rk_|pk_live|xox[abprs]-|glpat-|akia|asia|aiza|ya29\.)/i;
+const ONE_CASE = /^([A-Z0-9_.-]+|[a-z0-9_.-]+)$/;
+
+/**
+ * A long bare line that is more likely encoded text than a name: no "_", or mixed
+ * case, as base64url text ("Ab_9-xY...=") and most access tokens have.
+ */
+const encoded = (key, { bare }) => bare && key.length >= 24 && (!key.includes("_") || !ONE_CASE.test(key));
 
 /**
  * Whether a name found only in the env file is safe to print. A value that spills
  * onto a second line can look like "name=", so such lines are given by number.
  */
-const printable = (key, entry) => !entry.bare && !TOKEN_PREFIX.test(key) && /^([A-Z0-9_.-]{1,64}|[a-z0-9_.-]{1,64})$/.test(key);
+const printable = (key, entry) => !entry.bare && !TOKEN_PREFIX.test(key) && key.length <= 64 && ONE_CASE.test(key);
 
 /** Compare two parsed files. Only key names and line numbers come out. */
 export function compare(env, example) {
